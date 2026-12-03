@@ -1,23 +1,55 @@
 name: Build APK
 
+# 核心构建流程。push 到 main、推 v* 标签会自动跑（release 渠道）；
+# 手动入口在 debug.yml / beta.yml / release.yml，通过 workflow_call 复用到这份定义。
 on:
   push:
     branches: [ main ]
     tags: [ 'v*' ]
-  workflow_dispatch:
+  workflow_call:
+    inputs:
+      channel:
+        description: 构建渠道，debug / beta / release
+        type: string
+        default: release
+      bump:
+        description: 构建前是否把 pubspec.yaml 的版本号递增并提交回 main
+        type: string
+        default: 'false'
+      beta_suffix:
+        description: beta 渠道的序号后缀，留空则用本次运行编号
+        type: string
+        default: ''
+    # fork 仓库没有这四条 Secret，声明成可选，缺了就走备用签名逻辑。
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      ANDROID_KEY_ALIAS:
+        required: false
+      ANDROID_KEY_PASSWORD:
+        required: false
 
 permissions:
   contents: write
 
-# A newer commit on the same ref makes the previous build obsolete.
+# 同一渠道、同一 ref 的新构建让旧构建作废。手动触发的构建之间不互相取消，
+# 否则手动发 beta 时会把正在跑的正式版掐掉。
 concurrency:
-  group: build-apk-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-apk-${{ inputs.channel || 'release' }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      # inputs 在 push 事件下为空对象，这里统一兜成 release。
+      CHANNEL: ${{ inputs.channel || 'release' }}
+      # main 上的既有行为：每次构建先把 patch 号 +1 再打包，Release 才有新版本号。
+      BUMP_VERSION: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/main')) || inputs.bump }}
+      BETA_SUFFIX: ${{ inputs.beta_suffix }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -47,7 +79,7 @@ jobs:
           cache: true
 
       - name: Increment semantic app version
-        if: github.ref == 'refs/heads/main'
+        if: env.BUMP_VERSION == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -98,7 +130,7 @@ jobs:
         run: flutter pub get
 
       # tag 推送时版本就是 pubspec 里的值；main 上的构建则已经被上一步 +1 过，
-      # 两种情况的 tag 名都从这里统一取，下面发布时不再各算各的。
+      # 两种情况的版本号都从这里统一取，后面不再各算各的。
       - name: Read app version
         id: app_version
         run: |
@@ -111,12 +143,27 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "构建版本 $VERSION"
 
+      # beta 包的版本名带 -beta.N：包内 versionName 与实际产物对得上，
+      # 装过 beta 的设备上正式版仍是更高版本，能正常覆盖升级。
+      - name: Compute build name
+        id: build_name
+        run: |
+          set -e
+          NAME="${{ steps.app_version.outputs.version }}"
+          if [ "$CHANNEL" = "beta" ]; then
+            SUFFIX="${BETA_SUFFIX:-${{ github.run_number }}}"
+            NAME="${NAME}-beta.${SUFFIX}"
+          fi
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "产物版本 $NAME"
+
       # 固定发布签名：早期版本每次都用 CI 临时生成的 debug 证书，指纹每次都变，
       # 新装包无法覆盖旧版本（INSTALL_FAILED_UPDATE_INCOMPATIBLE）。
-      # 密钥存在仓库 Secret 里，构建时还原；缺失则回退 debug 签名并告警。
+      # 密钥存在仓库 Secret 里，构建时还原；缺失则回退备用签名并告警。
       # fork 出来的仓库不会继承原仓库的 Secret，这里先看有没有。
       - name: Detect signing secret
         id: signing
+        if: env.CHANNEL != 'debug'
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
@@ -129,16 +176,12 @@ jobs:
 
       # 正式版必须用仓库固定的正式签名：备用签名是 CI 现生成/缓存的一张，
       # 换 runner 或缓存被逐出就会变指纹，已装用户只能卸载重装。
-      # 所以 tag 构建缺 Secret 直接失败，而不是静默降级成备用签名。
-      - name: Require official signing for tagged release
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          HAS_SECRET: ${{ steps.signing.outputs.has_secret }}
+      # 所以正式渠道缺 Secret 直接失败，而不是静默降级成备用签名。
+      - name: Require official signing for release channel
+        if: env.CHANNEL == 'release' && steps.signing.outputs.has_secret != 'true'
         run: |
-          if [ "$HAS_SECRET" != "true" ]; then
-            echo "::error::正式版构建缺少 ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD 四个 Secret，APK 指纹会随构建环境变化，已安装用户无法覆盖升级。"
-            exit 1
-          fi
+          echo "::error::正式版构建缺少 ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD 四个 Secret，APK 指纹会随构建环境变化，已安装用户无法覆盖升级。"
+          exit 1
 
       # 备用签名：同一仓库的自建构建共用一个 keystore，避免每次全新生成导致无法覆盖安装。
       - name: Restore fallback signing key
@@ -150,6 +193,7 @@ jobs:
           key: mtforum-fallback-keystore-v1
 
       - name: Configure release signing
+        if: env.CHANNEL != 'debug'
         env:
           HAS_SECRET: ${{ steps.signing.outputs.has_secret }}
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -186,7 +230,7 @@ jobs:
             -storepass "$FALLBACK_STORE_PASSWORD" -alias "$FALLBACK_KEY_ALIAS" | grep "SHA256:"
 
       - name: Save fallback signing key
-        if: always() && steps.signing.outputs.has_secret == 'false' && steps.fallback_key.outputs.cache-hit != 'true' && hashFiles('fallback-release.jks') != ''
+        if: always() && env.CHANNEL != 'debug' && steps.signing.outputs.has_secret == 'false' && steps.fallback_key.outputs.cache-hit != 'true' && hashFiles('fallback-release.jks') != ''
         uses: actions/cache/save@v4
         with:
           path: fallback-release.jks
@@ -200,23 +244,30 @@ jobs:
       - name: Analyze
         run: flutter analyze
 
+      - name: Build debug APK
+        if: env.CHANNEL == 'debug'
+        run: flutter build apk --debug --no-pub --dart-define=APP_VERSION=${{ steps.build_name.outputs.name }}
+
       - name: Build universal APK
-        run: flutter build apk --release --no-pub --dart-define=APP_VERSION=${{ steps.app_version.outputs.version }}
+        if: env.CHANNEL != 'debug'
+        run: flutter build apk --release --no-pub --build-name=${{ steps.build_name.outputs.name }} --dart-define=APP_VERSION=${{ steps.build_name.outputs.name }}
 
       - name: Build split APKs
-        run: flutter build apk --release --split-per-abi --no-pub --dart-define=APP_VERSION=${{ steps.app_version.outputs.version }}
+        if: env.CHANNEL != 'debug'
+        run: flutter build apk --release --split-per-abi --no-pub --build-name=${{ steps.build_name.outputs.name }} --dart-define=APP_VERSION=${{ steps.build_name.outputs.name }}
 
       # 把实际签进包里的证书打出来，方便对不上时直接比对指纹。
       # --split-per-abi 之后 app-release.apk 可能已被清理，这里挑任意一个产物即可。
       - name: Show APK signing certificate
+        if: env.CHANNEL != 'debug'
         continue-on-error: true
         run: |
           set +e
           APK=$(ls build/app/outputs/flutter-apk/*.apk 2>/dev/null | head -1)
-          BT=$(ls -d "${ANDROID_SDK_ROOT:-$ANDROID_HOME}"/build-tools/* 2>/dev/null | sort -V | tail -1)
+          BUILD_TOOLS=$(ls -d "${ANDROID_SDK_ROOT:-$ANDROID_HOME}"/build-tools/* 2>/dev/null | sort -V | tail -1)
           echo "检查 $APK"
-          if [ -n "$BT" ] && [ -x "$BT/apksigner" ] && [ -n "$APK" ]; then
-            "$BT/apksigner" verify --print-certs "$APK" | grep -E "Signer #1 certificate (DN|SHA-256)"
+          if [ -n "$BUILD_TOOLS" ] && [ -x "$BUILD_TOOLS/apksigner" ] && [ -n "$APK" ]; then
+            "$BUILD_TOOLS/apksigner" verify --print-certs "$APK" | grep -E "Signer #1 certificate (DN|SHA-256)"
           else
             echo "apksigner 不可用，跳过证书打印"
           fi
@@ -233,21 +284,33 @@ jobs:
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
 
+      # Artifacts 要登录才能下、90 天就过期；调试包只留在 Artifacts，正式渠道另外发 Release。
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: mtforum-apks
+          name: mtforum-${{ env.CHANNEL }}-apks
           path: build/app/outputs/flutter-apk/*.apk
           if-no-files-found: error
+          retention-days: ${{ env.CHANNEL == 'debug' && 7 || 90 }}
 
-      # 每次构建都发 Release，不再只认 v* 标签：Artifacts 要登录才能下、90 天
-      # 就过期，手机上想直接装包只有 Releases 这条公开链接。
+      # beta 包挂在 -beta.N 的预发布标签下，不占 latest，正式版不会因为 beta 被顶掉。
+      - name: Publish beta pre-release
+        if: env.CHANNEL == 'beta'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.build_name.outputs.name }}
+          name: v${{ steps.build_name.outputs.name }}
+          prerelease: true
+          make_latest: false
+          generate_release_notes: true
+          files: build/app/outputs/flutter-apk/*.apk
+
       # tag 名按版本号取，同一版本重复构建只会更新同一个 Release 的附件，
       # 不会堆出一串同名版本。
       # 只有 main 和 v* 标签才发 Release；其他分支手动触发时只产出 Artifacts，
       # 版本号没 +1，发出去会覆盖线上同名 Release 的安装包。
       - name: Publish release
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+        if: env.CHANNEL == 'release' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', steps.app_version.outputs.version) }}

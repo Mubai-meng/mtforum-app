@@ -35,12 +35,17 @@ flutter build apk --release --target-platform android-arm64  # arm64 单架构
 
 ## 云端构建
 
-推送到 `main`、推 `v*` 标签或手动触发 `Build APK` workflow，都会构建 APK，产物有两条出口：
+推送到 `main`、推 `v*` 标签都会构建正式包；需要手动出包时，在 Actions 里按渠道触发：
 
-1. Actions 运行页的 Artifacts（需登录，保留 90 天）；
-2. GitHub Releases（公开下载，长期保留）。
+| workflow | 产物 | 出口 |
+| --- | --- | --- |
+| `Build Debug APK` | 调试包，不改版本号 | Artifacts（保留 7 天） |
+| `Build Beta APK` | `v<版本>-beta.<序号>` 测试包 | Releases 预发布（不占 latest） |
+| `Build Release APK` | 正式包 | Releases（latest） |
 
-`main` 上的构建会先把 `pubspec.yaml` 的 patch 号 +1，Release 的 tag 就用这个版本号
+三个入口都复用 `build-apk.yml` 里的同一套构建逻辑。正式包在 Actions 的 Artifacts 里也会留一份（需登录，保留 90 天），Releases 则是公开下载、长期保留。
+
+`main` 上的构建和勾选了 `bump` 的手动正式版会先把 `pubspec.yaml` 的 patch 号 +1，Release 的 tag 就用这个版本号
 （如 `v2.2.6`）；推 `v*` 标签时则用标签名本身。同一版本重复构建只更新同一个 Release
 的附件，不会堆出一串同名版本。
 

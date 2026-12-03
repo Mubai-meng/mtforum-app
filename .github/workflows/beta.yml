@@ -1,0 +1,22 @@
+name: Build Beta APK
+
+# 手动触发：出 release 渠道的测试包，挂在 v<版本>-beta.<序号> 的预发布标签下，
+# 不占 latest，正式版不会被测试包顶掉。
+on:
+  workflow_dispatch:
+    inputs:
+      suffix:
+        description: beta 序号，留空则用本次运行编号
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-apk.yml
+    with:
+      channel: beta
+      beta_suffix: ${{ inputs.suffix }}
+    secrets: inherit

@@ -1,0 +1,15 @@
+name: Build Debug APK
+
+# 手动触发：只出调试包，产物留在 Actions 的 Artifacts（保留 7 天）。
+# 不发 Release、不改动 pubspec.yaml 版本，用 gradle 默认的 debug 签名。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-apk.yml
+    with:
+      channel: debug

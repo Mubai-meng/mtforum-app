@@ -1,0 +1,22 @@
+name: Build Release APK
+
+# 手动触发：出正式包并发布 Release，tag 用 pubspec.yaml 里的版本号，标记为 latest。
+# 勾选 bump 会先把 patch 号 +1 提交回 main 再构建，不勾则覆盖当前版本的 Release 附件。
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 构建前递增 pubspec.yaml 版本并提交回 main
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-apk.yml
+    with:
+      channel: release
+      bump: ${{ inputs.bump }}
+    secrets: inherit
