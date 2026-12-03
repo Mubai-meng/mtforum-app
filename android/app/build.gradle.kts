@@ -49,6 +49,13 @@ android {
                 storePassword = keystoreProperties.getProperty("storePassword")
                 keyAlias = keystoreProperties.getProperty("keyAlias")
                 keyPassword = keystoreProperties.getProperty("keyPassword")
+                // AGP 默认只签 v2。显式打开 v3：v2+v3 双签名对 Android 9+ 走 v3
+                // 的密钥轮换能力，对 7.0/8.0 仍回退到 v2，覆盖面最广。
+                // v1 保持关闭（minSdk 24，不需要 jar 签名），v4 只用于增量安装，与分发无关。
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
+                enableV4Signing = false
             }
         }
     }
