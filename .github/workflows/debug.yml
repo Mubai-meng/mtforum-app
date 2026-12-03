@@ -1,17 +1,107 @@
 name: Build Debug APK
 
-# 手动触发：只出调试包，产物留在 Actions 的 Artifacts（保留 7 天）。
-# 不发 Release、不改动 pubspec.yaml 版本，用 gradle 默认的 debug 签名。
+# 手动触发：只出 64 位（arm64-v8a）调试包，产物留在 Actions 的 Artifacts（保留 7 天）。
+# 不发 Release、不改 pubspec.yaml 版本，用 Gradle 默认的 debug 签名。
+# 本文件自包含，不依赖任何可复用工作流。
 on:
   workflow_dispatch:
 
-# 可复用工作流声明了 contents: write，调用方给的权限不能比它低，否则启动就失败。
-# 调试包不发 Release，这里的写权限只是为了通过工作流校验。
+# 调试包只上传 Artifacts，不写仓库，只读权限就够。
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: build-debug-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
-    uses: ./.github/workflows/build-apk.yml
-    with:
-      channel: debug
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      APP_CHANNEL: debug
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-debug-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-debug-
+            gradle-${{ runner.os }}-
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.8'
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Read app version
+        id: app_version
+        run: |
+          set -e
+          VERSION=$(sed -n 's/^version: *\([0-9][0-9.]*\)+.*$/\1/p' pubspec.yaml)
+          if [ -z "$VERSION" ]; then
+            echo "pubspec.yaml 里没读到 version" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "调试包版本 $VERSION"
+
+      - name: Generate launcher icons
+        run: |
+          python3 -m pip install --user Pillow
+          python3 tool/generate_launcher_icon.py
+
+      - name: Analyze
+        run: flutter analyze
+
+      # 只出 arm64-v8a。包体 97% 是原生库（libflutter.so + libapp.so），
+      # 打三种 ABI 等于把同一份原生库塞三份，体积直接三倍。
+      - name: Build debug APK (arm64-v8a)
+        run: |
+          flutter build apk --debug --no-pub \
+            --target-platform android-arm64 \
+            --dart-define=APP_VERSION=${{ steps.app_version.outputs.version }}
+
+      - name: Collect APK
+        run: |
+          set -e
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-debug.apk \
+            "dist/mtforum-debug-${{ steps.app_version.outputs.version }}-arm64-v8a.apk"
+          ls -la dist/
+
+      # 构建失败也要存，否则下次还得重新下 Gradle 发行包和全部依赖。
+      - name: Save Gradle cache
+        if: always() && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-debug-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mtforum-debug-apk-arm64
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 7
