@@ -1,9 +1,8 @@
 name: Build Release APK
 
-# 正式包。三种触发方式：
-#   1. 手动触发：出包并按 pubspec 版本号发布 Release（标记 latest）
-#   2. push 到 main：先把 patch 号 +1 提交回 main，再出包发布
-#   3. 推 v* 标签：按标签版本出包发布
+# 正式包。只支持手动触发，不随 push / tag 自动运行。
+# 在 main 分支上手动触发会出包并发布 Release（标记 latest）；
+# 在其他分支触发只产出 Artifacts，不发 Release（版本号没 +1，发出去会覆盖线上同名包）。
 # 只出 64 位（arm64-v8a）。本文件自包含，不依赖任何可复用工作流。
 on:
   workflow_dispatch:
@@ -12,18 +11,14 @@ on:
         description: 构建前递增 pubspec.yaml 版本并提交回 main
         type: boolean
         default: false
-  push:
-    branches: [ main ]
-    tags: [ 'v*' ]
 
 permissions:
   contents: write
 
-# 同一渠道、同一 ref 的新构建让旧构建作废。手动触发的构建之间不互相取消，
-# 否则手动发版时会把正在跑的自动构建掐掉。
+# 只支持手动触发，构建之间不互相取消：手动发版时不该把上一次正在跑的构建掐掉。
 concurrency:
   group: build-release-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -31,8 +26,8 @@ jobs:
     timeout-minutes: 25
     env:
       APP_CHANNEL: release
-      # main 上的既有行为：每次构建先把 patch 号 +1 再打包，Release 才有新版本号。
-      APP_BUMP: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/main')) || inputs.bump }}
+      # 是否在构建前把 patch 号 +1 并提交回 main，由手动触发的勾选项决定。
+      APP_BUMP: ${{ inputs.bump }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -113,8 +108,7 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
-      # tag 推送时版本就是 pubspec 里的值；main 上的构建则已经被上一步 +1 过，
-      # 两种情况的版本号都从这里统一取。
+      # 勾选 bump 时版本已被上一步 +1，不勾则直接用 pubspec 里的值，统一从这里取。
       - name: Read app version
         id: app_version
         run: |
@@ -144,65 +138,27 @@ jobs:
 
       # 正式版必须用仓库固定的正式签名：备用签名是 CI 现生成/缓存的一张，
       # 换 runner 或缓存被逐出就会变指纹，已装用户只能卸载重装。
-      # 手动正式版和 tag 推送缺 Secret 直接失败；main 上的自动构建沿用兜底，
-      # 否则没有 Secret 的 fork 仓库会被完全掐断。
+      # 这个工作流只能手动触发，所以缺 Secret 一律直接失败，不留兜底。
       - name: Require official signing for release channel
-        if: steps.signing.outputs.has_secret != 'true' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
+        if: steps.signing.outputs.has_secret != 'true'
         run: |
           echo "::error::正式版构建缺少 ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD 四个 Secret，APK 指纹会随构建环境变化，已安装用户无法覆盖升级。"
           exit 1
 
-      # 备用签名：同一仓库的自建构建共用一个 keystore，避免每次全新生成导致无法覆盖安装。
-      - name: Restore fallback signing key
-        id: fallback_key
-        if: steps.signing.outputs.has_secret == 'false'
-        uses: actions/cache/restore@v4
-        with:
-          path: fallback-release.jks
-          key: mtforum-fallback-keystore-v1
-
       - name: Configure release signing
         env:
-          HAS_SECRET: ${{ steps.signing.outputs.has_secret }}
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          FALLBACK_STORE_PASSWORD: mtforum-fallback
-          FALLBACK_KEY_ALIAS: mtforum-fallback
         run: |
           set -e
-          if [ "$HAS_SECRET" = "true" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/release.jks"
-            printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
-              "$GITHUB_WORKSPACE/release.jks" "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" \
-              > android/key.properties
-            keytool -list -v -keystore "$GITHUB_WORKSPACE/release.jks" \
-              -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" | grep "SHA256:"
-            exit 0
-          fi
-          KS="$GITHUB_WORKSPACE/fallback-release.jks"
-          if [ ! -f "$KS" ]; then
-            keytool -genkeypair -keystore "$KS" -alias "$FALLBACK_KEY_ALIAS" \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass "$FALLBACK_STORE_PASSWORD" -keypass "$FALLBACK_STORE_PASSWORD" \
-              -dname "CN=MT Forum Self Build, O=Local, C=CN"
-            echo "已生成备用签名（将写入 Actions 缓存）"
-          else
-            echo "复用缓存里的备用签名"
-          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/release.jks"
           printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
-            "$KS" "$FALLBACK_STORE_PASSWORD" "$FALLBACK_KEY_ALIAS" "$FALLBACK_STORE_PASSWORD" \
+            "$GITHUB_WORKSPACE/release.jks" "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" \
             > android/key.properties
-          keytool -list -v -keystore "$KS" \
-            -storepass "$FALLBACK_STORE_PASSWORD" -alias "$FALLBACK_KEY_ALIAS" | grep "SHA256:"
-
-      - name: Save fallback signing key
-        if: always() && steps.signing.outputs.has_secret == 'false' && steps.fallback_key.outputs.cache-hit != 'true' && hashFiles('fallback-release.jks') != ''
-        uses: actions/cache/save@v4
-        with:
-          path: fallback-release.jks
-          key: mtforum-fallback-keystore-v1
+          keytool -list -v -keystore "$GITHUB_WORKSPACE/release.jks" \
+            -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" | grep "SHA256:"
 
       - name: Generate launcher icons
         run: |
@@ -263,14 +219,14 @@ jobs:
 
       # tag 名按版本号取，同一版本重复构建只会更新同一个 Release 的附件，
       # 不会堆出一串同名版本。
-      # 只有 main 和 v* 标签才发 Release；其他分支手动触发时只产出 Artifacts，
+      # 只有 main 上手动触发才发 Release；其他分支触发时只产出 Artifacts，
       # 版本号没 +1，发出去会覆盖线上同名 Release 的安装包。
       - name: Publish release
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', steps.app_version.outputs.version) }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', steps.app_version.outputs.version) }}
+          tag_name: v${{ steps.app_version.outputs.version }}
+          name: v${{ steps.app_version.outputs.version }}
           generate_release_notes: true
           make_latest: true
           files: dist/*.apk
