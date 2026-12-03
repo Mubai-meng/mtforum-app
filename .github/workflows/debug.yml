@@ -5,8 +5,10 @@ name: Build Debug APK
 on:
   workflow_dispatch:
 
+# 可复用工作流声明了 contents: write，调用方给的权限不能比它低，否则启动就失败。
+# 调试包不发 Release，这里的写权限只是为了通过工作流校验。
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
